@@ -1,13 +1,11 @@
 # 运行时产物 / 个人数据，不要提交
 output/
-.all_videos.json
-.allcovers/
-.year_words.json
+data/
+config/config.json
+
+# 日志与状态
 *.log
 .comment_monitor_state.json
-
-# 真实关键词配置含个人数据，仓库只放示例
-config.json
 
 # Python 缓存
 __pycache__/
