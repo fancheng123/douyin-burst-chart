@@ -1,104 +1,150 @@
-# 抖音图文作品自动化工作流（Agent 操作手册）
+# 抖音年度关键词图文 · 自动化工作流手册
 
-> 记录从零搭环境 → 安装抖音开放 CLI → 用 HyperFrames 做视觉素材 → 分析账号数据 → 发布抖音图文作品的完整链路。
-> 本环境为「每天可能是全新环境」，所有产物输出到 `/workspace/`。
-
----
-
-## 0. 环境约定（先记住这几条）
-
-- 不要去找 `/workspace/hyperframes` 源码或任何 `-工程源码/` 目录——它们可能不存在，也不需要。
-- HyperFrames CLI 用 `npx` 自动下载，**不要 git clone**。
-- 中文字体系统自带：
-  - 无衬线：`/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc`、`NotoSansCJK-Bold.ttc`
-  - 衬线（宋体感）：`/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc`、`NotoSerifCJK-Bold.ttc`
-- WebGL / Three.js **是否可用必须实测**（见 0.2），不要凭印象启用或禁用。
-- 所有产物输出到 `/workspace/`。
-
-### 0.1 bootstrap（幂等，最先执行）
-
-保存为 `bootstrap.sh` 并执行 `bash bootstrap.sh`：
-
-```bash
-FF=""
-for c in /usr/bin/ffmpeg /usr/local/bin/ffmpeg ffmpeg; do
-  command -v "$c" >/dev/null 2>&1 && "$c" -hide_banner -encoders 2>/dev/null | grep -qi libx264 && FF="$c" && break
-done
-if [ -z "$FF" ]; then
-  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg >/dev/null 2>&1
-  FF=/usr/bin/ffmpeg
-fi
-echo "FFMPEG=$FF"
-python3 -c "import edge_tts" 2>/dev/null || python3 -m pip install -q --break-system-packages edge-tts >/dev/null 2>&1 || python3 -m pip install -q edge-tts >/dev/null 2>&1
-python3 -c "import edge_tts" && echo "EDGE_TTS=OK" || echo "EDGE_TTS=FAIL"
-[ -f /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc ] && echo "FONT=OK" || { apt-get install -y -qq fonts-noto-cjk >/dev/null 2>&1; echo "FONT=INSTALLED"; }
-echo "HF=使用 npx -y hyperframes@latest，无需 clone"
-```
-
-出现 `FFMPEG=...`、`EDGE_TTS=OK`、`FONT=OK` 即成功。**不要再做多余的 pip / pyenv / PEP668 尝试。** 后续渲染用这里输出的 FFMPEG 路径（通常是 `/usr/bin/ffmpeg`）。
-
-### 0.2 两个必踩的坑（本环境实测）
-
-**坑 1：npm 卡死的根因是 `NPM_CONFIG_CAFILE` 环境变量。** 默认腾讯源返回 http tarball 被 npm 安全策略拒绝，官方源直接挂起。所有 `npx` 命令都要带这个前缀：
-
-```bash
-env npm_config_cafile= npx -y --registry=https://registry.npmmirror.com/ hyperframes@latest <command>
-```
-
-如果 CLI 已被 npx 缓存，可直接用缓存路径避免重复下载：
-
-```bash
-HF=$(find /root/.npm/_npx -path "*hyperframes/bin/hyperframes.mjs" 2>/dev/null | head -n1)
-env npm_config_cafile= node "$HF" <command>
-```
-
-**坑 2：WebGL 实测为 NULL。** 本沙箱 Chrome 144 EGL/SwANGLE 初始化失败，`canvas.getContext('webgl')` 返回 null。用最小 composition 项目 snapshot 截图确认后，渲染固定走**伪 3D（SVG 2.5D）分支**，不要尝试真 3D（Three.js / `path-traced-3d`）。云电脑环境以实际检测为准。
-
-### 0.3 其他环境事实
-
-- `hyperframes doctor` 会提示 `whisper-cpp`、`Kokoro TTS` 未装——都是可选项，不影响主流程。
-- `chrome-headless-shell` 未装，snapshot 走普通 Chrome 截图回退，实测可用。
-- `/dev/shm` 只有 64 MB（Chrome 建议 ≥256 MB），若渲染崩溃需提升 shm 或加 `--disable-dev-shm-usage`。
-- `Can't open display :0` 是无图形环境的无害提示，忽略即可。
+> 从零搭环境 → 抖音 CLI 拉作品数据 → 生成年度关键词球形爆炸图 → 发布抖音图文 → 评论自动回复。
+>
+> **这份手册面向"拿到仓库就能复现"**：所有路径相对本仓库目录，所有环境差异用 `env_probe.py` 实测后按分支处理，不假设任何固定绝对路径、不假设 root 权限、不假设某个沙箱特有状态。
 
 ---
 
-## 1. 抖音开放 CLI
+## 目录
 
-### 1.1 安装
+- [0. 三分钟速通](#0-三分钟速通)
+- [1. 项目结构](#1-项目结构)
+- [2. 环境准备（bootstrap + 实测）](#2-环境准备bootstrap--实测)
+- [3. 抖音开放 CLI](#3-抖音开放-cli)
+- [4. 作品数据分析](#4-作品数据分析)
+- [5. 年度关键词球形爆炸图](#5-年度关键词球形爆炸图)
+- [6. 发布抖音图文](#6-发布抖音图文)
+- [7. HyperFrames 视频素材（可选）](#7-hyperframes-视频素材可选)
+- [8. 评论自动回复（可选）](#8-评论自动回复可选)
+- [9. 排错 FAQ](#9-排错-faq)
+- [10. 约定与本沙箱实测备注](#10-约定与本沙箱实测备注)
 
-官方安装脚本（Linux 用 `install.sh`）：
+---
+
+## 0. 三分钟速通
+
+只需要"出关键词图"的话，**不需要抖音账号**，三步即可：
+
+```bash
+git clone https://github.com/fancheng123/douyin-burst-chart.git
+cd douyin-burst-chart
+python3 -m pip install -r requirements.txt   # 或先 bash bootstrap.sh
+cp config.example.json config.json
+python3 gen_wordball.py
+```
+
+产物在 `output/png/*.png`（1080×1920 竖屏，可直接发抖音图文）和 `output/svg/*.svg`。
+
+> 想生成自己的账号数据？走第 3、4 节（需要抖音 CLI 扫码登录）。
+> 想发布到抖音？走第 6 节（需要登录 + `--yes` 确认）。
+
+---
+
+## 1. 项目结构
+
+```
+douyin-burst-chart/
+├── agents.md                  # 本手册
+├── README.md                  # 快速开始
+├── requirements.txt           # Python 依赖
+├── config.example.json        # 关键词配置示例（复制为 config.json 使用）
+├── bootstrap.sh               # 幂等环境引导：装依赖 + 检测（跨平台、不强依赖 root）
+├── env_probe.py               # 环境能力实测：ffmpeg / 字体 / 浏览器 / WebGL（输出+JSON）
+├── gen_wordball.py            # 球形爆炸图生成：SVG + PNG，自动探测字体与浏览器
+├── fetch_videos.py            # 翻页拉取账号全部作品 -> all_videos.json
+├── publish_image_text.py      # 图文投稿：上传图片+占位视频+publish（默认预演）
+└── output/                    # 运行产物（.gitignore 忽略）
+    ├── svg/                   # 各年矢量图
+    └── png/                   # 各年竖屏图（可发布）
+```
+
+**所有脚本都以自身所在目录为根**（`Path(__file__).resolve().parent`），从任意工作目录调用都可以：
+```bash
+python3 /path/to/douyin-burst-chart/gen_wordball.py   # 产物仍在该仓库的 output/
+```
+
+---
+
+## 2. 环境准备（bootstrap + 实测）
+
+### 2.1 前置要求
+
+| 依赖 | 用途 | 必需? |
+|------|------|------|
+| Python 3.8+ | 运行所有脚本 | ✅ |
+| pip | 装依赖 | ✅ |
+| 中文字体 | 词云渲染（Noto CJK / 宋体 / 苹方 / 微软雅黑） | ✅ 出图必需 |
+| Chromium / Chrome | SVG→PNG 截图 | ⚠️ 无则只出 SVG |
+| ffmpeg（含 libx264） | 占位视频、视频渲染 | ⚠️ 仅发布/视频需要 |
+| 抖音开放 CLI | 拉数据、发布 | ⚠️ 仅账号相关环节需要 |
+
+字体是最容易踩坑的一项：Linux 装 `fonts-noto-cjk`，macOS 用自带 `STSong`/`PingFang`，Windows 用自带 `simsun`/`msyh`。`env_probe.py` 会自动探测并把结果写进 SVG 的 font-family。
+
+### 2.2 bootstrap（幂等，先跑）
+
+```bash
+bash bootstrap.sh
+```
+
+它会：装 Python 依赖 → 探测带 x264 的 ffmpeg（没有就尝试用 apt/brew 装）→ 探测中文字体（Linux 下缺失会尝试装 Noto）→ 检查抖音 CLI。可反复执行，不会重复破坏环境。**不强依赖 root**：普通用户会在需要时尝试 `sudo`。
+
+### 2.3 环境实测（关键：不凭印象）
+
+```bash
+python3 env_probe.py           # 人类可读报告 + 技术分支建议
+python3 env_probe.py --json    # 机器可读，供脚本消费
+```
+
+它实测四项并给出分支建议：
+
+| 探测项 | 影响的技术分支 |
+|--------|---------------|
+| 中文字体能否被 PIL 加载 | 能→正常出图；不能→词云豆腐块，需装字体或 `--font` 指定 |
+| ffmpeg 是否含 libx264 | 有→可渲染视频/占位视频；无→纯图文出图不受影响 |
+| Chromium/Chrome 是否存在 | 有→SVG 直接截 PNG；无→只出 SVG |
+| WebGL 是否可用 | 可用→HyperFrames 可试真 3D；不可用→固定走伪 3D(SVG 2.5D) |
+
+> **为什么要实测而不是写死结论**：环境会变（换机器、换浏览器版本）。本仓库早期把"WebGL=NULL"当常量写死，换环境后就错了。现在统一由 `env_probe.py` 现测现判。探测实现里特意解析 `<title>` 标签而非全 DOM 字符串——因为 Chromium `--dump-dom` 会把 `<script>` 源码本身也打印出来，直接搜字符串会把源码里的 `WEBGL_OK` 误当成探测结果。
+
+---
+
+## 3. 抖音开放 CLI
+
+### 3.1 安装
+
+官方安装脚本（Linux/macOS 用 `install.sh`）：
 
 ```bash
 curl --fail --location --proto '=https' --proto-redir '=https' \
   'https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/install.sh' -o /tmp/install.sh
 sh /tmp/install.sh
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH"     # 装到用户目录，无需 root
 douyin-open-cli --version
 ```
 
-CLI 装到 `/root/.local/bin/douyin-open-cli`，Skill 文档在 `/root/.agents/skills/douyin-open-cli/`。
+装完后 `douyin-open-cli` 一般在 `$HOME/.local/bin/`（Windows 用官方对应的 `.ps1` 脚本）。若 `bootstrap.sh` 已提示安装成功可跳过。
 
-### 1.2 登录（扫码授权）
+### 3.2 登录（扫码授权）
 
 ```bash
-douyin-open-cli auth login --begin     # 返回 qr_image_path，展示二维码给用户扫码
+douyin-open-cli auth login --begin     # 返回 qr_image_path，把二维码展示给用户扫码
 douyin-open-cli auth login --complete  # 用户扫码确认后执行
 douyin-open-cli auth status            # 验证登录态、凭证过期时间、scope
 ```
 
 要点：
-- 二维码有效期约 10 分钟。
-- `--begin` 后把二维码图片**直接分享给用户**（用图片分享工具，不要只给文件卡片）。
-- 凭证约 6 小时过期，过期后 `auth status` 会提示 `reauthorization_required`，需重新扫码。
+- 二维码有效期约 10 分钟；`--begin` 后把二维码图片**直接发给用户**（图片分享，不是文件卡片）。
+- 凭证约 6 小时过期，过期后 `auth status` 提示 `reauthorization_required`，需重新扫码。
+- 在无图形界面的环境会出现 `Can't open display :0`，属无害提示，忽略。
 
-### 1.3 命令能力图谱
+### 3.3 命令能力图谱
 
 | 命令组 | 能力 |
 |--------|------|
 | `auth` | 登录、状态、退出 |
-| `video` | `list`（作品列表）、`get`（详情）、`parse`/`text`（视频文本识别）、`upload`、`upload-image`、`publish` |
-| `comment` | `list`（评论列表）、`reply`、`reply-list` |
+| `video` | `list` 作品列表、`get` 详情、`parse`/`text` 视频文本识别、`upload`、`upload-image`、`publish` |
+| `comment` | `list` 评论、`reply` 回复、`reply-list` |
 | `search` | `all`/`image-text`/`users`/`video`/`vision`（V3 搜索） |
 | `user` | 资料、收藏、喜欢 |
 | `history` | 观看/评论/搜索/直播观看历史 |
@@ -106,23 +152,32 @@ douyin-open-cli auth status            # 验证登录态、凭证过期时间、
 | `self` | 版本检查与升级 |
 
 **不支持的能力：**
-- ❌ **直播开播**：无 `live` 命令，授权 scope 里也没有开播/推流权限。
-- ❌ **自动选音乐**：投稿只能传 `music_id`（音乐 ID），CLI 没有音乐搜索接口。
+- ❌ **直播开播**：无 `live` 命令，授权 scope 也没有开播/推流权限。
+- ❌ **自动选音乐**：投稿只能传 `music_id`，CLI 没有音乐搜索接口；不传则用抖音默认（发布后在 App 内换）。
 - ❌ **视频本体下载**：`video get` 只给封面+文案，没有 play_addr；无下载命令；分享页 HTML 里也没有 mp4 直链。
 
-### 1.4 作品数据获取与翻页
+### 3.4 CLI 输出的两个坑（通用）
+
+1. **多 JSON 输出**：CLI 常输出两行 JSON（第一行结果、第二行诊断）。解析只取第一个对象：
+   ```python
+   obj, _ = json.JSONDecoder().raw_decode(s[s.find('{'):])
+   ```
+   `fetch_videos.py` / `publish_image_text.py` 已封装此逻辑。
+2. **`--data @FILE` 路径解析有坑**：统一用 stdin 传参 `cat payload.json | douyin-open-cli video publish --data - --yes`。`publish_image_text.py` 已用 stdin。
+
+---
+
+## 4. 作品数据分析
+
+### 4.1 拉全作品
 
 ```bash
-douyin-open-cli video list --count 30 > videos.json
+python3 fetch_videos.py          # -> all_videos.json
+# 指定输出 / 每页数
+python3 fetch_videos.py --out my_videos.json --count 30
 ```
 
-返回结构关键点：
-- `data.data.AwemeList`：作品数组
-- `data.data.HasMore`：是否还有更多
-- `data.data.Cursor`：服务端游标，**可直接作为下一次的 `--max-time`**（保留相同下界，串行分页）
-- 每条作品：`ItemInfo.BaseInfo.{Id,Desc,CreateTime}`、`ItemInfo.StatisticsInfo.{DiggCountI64,CommentCountI64,ShareCountI64,CollectCount}`、`ItemInfo.VideoInfo.Cover.UrlList[]`、`ItemInfo.ShareInfo.Url`
-
-翻页循环（拉全所有作品）：
+翻页逻辑（`Cursor` 作为下一次 `--max-time`，串行分页，靠 `Id` 去重，遇 `HasMore=false` / 无新数据 / 游标不变则停）：
 
 ```python
 import subprocess, json
@@ -147,38 +202,131 @@ while page < 30:
     cursor = nxt
 ```
 
-注意：`--data` 不能和 `--count` 混用；接口实际返回可能少于请求数（平台过滤），不等于没有登录。
+返回结构关键点：
+- `data.data.AwemeList`：作品数组；`HasMore`：是否还有；`Cursor`：下一页游标。
+- 每条：`ItemInfo.BaseInfo.{Id,Desc,CreateTime}`、统计字段 `ItemInfo.StatisticsInfo.*`、`ItemInfo.VideoInfo.Cover.UrlList[]`（封面）。
 
-### 1.5 视频内容分析的边界
+注意：`--data` 不能和 `--count` 混用；接口实际返回可能少于请求数（平台过滤），不等于没登录。
+
+### 4.2 能分析到什么（边界）
 
 | 数据 | 能否拿到 | 说明 |
 |------|---------|------|
 | 文案 Desc / 话题 | ✅ | 全部作品都有 |
-| 封面图 | ✅ | `Cover.UrlList[0]` 可直接下载（540×960 竖屏） |
+| 封面图 | ✅ | `Cover.UrlList[0]` 可直接下载 |
 | 视频文本识别 `video parse` | ⚠️ | **仅新作品**有平台预识别文本；老作品返回 `item_id not available` |
 | 视频 MP4 直链 | ❌ | 拿不到，无法逐帧/语音分析 |
 
-结论：分析老作品靠「文案 + 封面视觉识别」两路；新作品可额外加 `video parse` 文本。
+结论：老作品靠「文案 + 封面视觉识别」两路；新作品可额外加 `video parse` 文本。
 
-### 1.6 投稿（重点）
+### 4.3 从数据到关键词
 
-CLI 输出常有**两行 JSON**（第一行结果、第二行诊断），解析必须用 `raw_decode` 只取第一个对象：
+1. 文案分词：jieba + 停用词 → 各年高频词。
+2. 下载全部封面，用联系表（PIL 拼图 + 视觉识别）逐画面提取词。
+3. curated 每年一组关键词，三类来源分别放进配置的 `both` / `text` / `visual`：
+   - **双印证**（`both`）：文案和画面都指向
+   - **仅文案**（`text`）
+   - **仅画面**（`visual`）：文案没有、靠封面补出
+4. **剔除平台生成的"年度回忆"视频**（文案含 `年度回忆`/`抖音热点记忆`）——它们不是用户创作主题。
+5. `core` 数组第一个词作为核心词（球心最大字）。
 
-```python
-d, _ = json.JSONDecoder().raw_decode(s[s.find('{'):])
+编辑 `config.json`（从 `config.example.json` 复制）即可，格式见第 5 节。
+
+---
+
+## 5. 年度关键词球形爆炸图
+
+### 5.1 风格
+
+纯黑背景 + 宋体衬线 + 每词一色（传统色卡感）+ 词紧密聚成球 + 核心词居中最大。竖屏 1080×1920，可直接发抖音图文。
+
+### 5.2 配置格式
+
+`config.json` 每年一个对象：
+
+```json
+{
+  "2018": {
+    "count": 5,
+    "core": ["西安"],
+    "both": ["长安城", "下雪"],
+    "text": ["冠军", "茂茂"],
+    "visual": ["QQ飞车", "钟鼓楼"]
+  }
+}
 ```
 
-`--data @FILE` 路径解析有坑，统一用 stdin 传参：`cat payload.json | douyin-open-cli video publish --data - --yes`
+- `count`：该年作品数（只用于底部说明文字，可留空）。
+- `core`：**第一个元素**是核心词，其余元素会被忽略（历史配置残留，可删）。
+- `both` / `text` / `visual`：关键词数组，来源分类只影响归档，渲染时按顺序排布。
 
-#### 1.6.1 普通视频投稿
+> `config.example.json` 是一份完整可运行示例（2018–2026）。`config.json` 已被 `.gitignore` 忽略，含个人数据的真实配置不会提交。
+
+### 5.3 生成
 
 ```bash
-douyin-open-cli video upload --file video.mp4 --yes          # 返回 video_id
-douyin-open-cli video upload-image --file cover.jpg --yes    # 返回 image_id（自定义封面）
-# 参数：video_id(必填) / text / custom_cover_image_url(image_id) / cover_tsp / private_status / publish_way
+python3 gen_wordball.py                    # 全部年份
+python3 gen_wordball.py 2018 2020          # 指定年份
+python3 gen_wordball.py --font /path/to/font.ttc   # 手动指定字体
+python3 gen_wordball.py --no-png           # 只出 SVG（无 Chromium 时）
+python3 gen_wordball.py --config other.json --out ./myout
 ```
 
-#### 1.6.2 图文投稿（Slides）—— 本次最终形态
+产物：
+```
+output/svg/2018.svg ...      # 矢量，可无损放大
+output/png/2018.png ...      # 1080×1920，Chromium 无头截图
+```
+
+脚本做的事：自动探测中文字体（Linux/macOS/Windows 多候选）→ 用 PIL `getbbox` 测量词宽 → **阿基米德螺旋 + 碰撞检测**从球心向外紧密排布 → 生成黑底彩色 SVG → 调用 Chromium 无头截图出 PNG。核心参数：
+
+| 参数 | 值 | 含义 |
+|------|-----|------|
+| 画布 | 1080×1920 | 竖屏 |
+| 球心 | (540, 1000) | CX, CY |
+| 球半轴 | RX=455, RY=620 | 词中心分布椭圆 |
+| 安全区 | MARGIN=42, TOP=350, BOT=1700 | 避开标题和底部说明 |
+| 词间距 | pad=8 | 太散/重叠的平衡点 |
+| 字号 | 核心 210 / 其余 150→114 | 递减 |
+| 配色 | 16 色传统色板 | 核心词月白，其余轮转 |
+
+布局算法（放不下会自动缩字号重试）：
+
+```python
+for step in range(6000):
+    theta = step * 0.13
+    r = 4.2 * theta
+    x = CX + r*math.cos(theta) - w/2
+    y = CY + r*0.92*math.sin(theta) - h/2   # 略扁，贴合竖屏
+    if not in_ball(x+w/2, y+h/2): continue   # 词中心在椭圆内
+    if not in_bounds(x, y, w, h): continue   # 四角在安全区，防裁切
+    if any(overlap(box, p) for p in placed): continue
+    place(word, sz, color, x, y); break
+```
+
+---
+
+## 6. 发布抖音图文
+
+### 6.1 前置
+
+1. 抖音 CLI 已登录（`auth status` 正常）。
+2. `output/png/` 下有图（第 5 节生成）。
+3. `env_probe.py` 确认 ffmpeg 可用（需要生成占位视频）。
+
+### 6.2 发布脚本（默认预演，安全）
+
+```bash
+python3 publish_image_text.py --text "我的年度关键词 #回忆"
+# 确认打印的 payload 无误后，加 --yes 真正发布
+python3 publish_image_text.py --text "我的年度关键词 #回忆" --yes
+# 仅自己可见先测试
+python3 publish_image_text.py --text "测试" --private 1 --yes
+```
+
+脚本流程：上传每张图拿 `image_id` → 生成并上传 1 秒黑屏静音占位视频拿 `video_id` → 组装 `publish_way=1` 图文 payload → 用 stdin 提交 publish。
+
+### 6.3 图文 payload 结构（核心知识点）
 
 ```json
 {
@@ -196,167 +344,126 @@ douyin-open-cli video upload-image --file cover.jpg --yes    # 返回 image_id�
 }
 ```
 
-**核心坑：纯图片图文也必须传 `video_id`！** 否则报 `2100005 参数不合法 / video_id must have a value`。解决办法：上传一个 1 秒静音占位视频拿 video_id：
+**反直觉的核心坑：纯图片图文也必须传 `video_id`！** 否则报 `2100005 参数不合法 / video_id must have a value`。解决办法就是先上传一个 1 秒静音占位视频（脚本自动做）：
 
 ```bash
 ffmpeg -y -f lavfi -i color=c=black:s=1080x1920:d=1 -f lavfi -i anullsrc=r=44100:cl=stereo \
-  -c:v libx264 -t 1 -pix_fmt yuv420p -c:a aac -shortest /tmp/placeholder.mp4
-douyin-open-cli video upload --file /tmp/placeholder.mp4 --yes
+  -c:v libx264 -t 1 -pix_fmt yuv420p -c:a aac -shortest placeholder.mp4
 ```
 
-其他字段：
-- `publish_way`：`0`=普通视频、`1`=Slides 图文、`2`=LivePhoto
-- `slides_clip_type`：`2`=图片、`3`=动图、`4`=视频
-- `auto_slide_duration`：固定传 `2`；`total_duration` = 图片数 × 单张时长
-- `music_id`：音乐 ID，无搜索接口，不传则用抖音默认（发布后可在 App 内更换）
-- `private_status`：`0`=全部、`1`=仅自己、`2`=好友可见
+字段说明：
+- `publish_way`：`0`=普通视频、`1`=Slides 图文、`2`=LivePhoto。
+- `slides_clip_type`：`2`=图片、`3`=动图、`4`=视频。
+- `auto_slide_duration`：固定 `2`；`total_duration` = 图片数 × 单张时长。
+- `music_id`：音乐 ID，无搜索接口，不传用默认（发布后 App 内可换）。
+- `private_status`：`0`=全部、`1`=仅自己、`2`=好友可见。
 
-**验证提示**：`--dry-run` 只检查 JSON 语法，不验证 API schema，图文接口是 experimental——真实能否成功必须实发一次才知道。
+> `--dry-run` 只检查 JSON 语法，不验证 API schema；图文接口是 experimental，真实能否成功必须实发一次。所以脚本默认 `--yes` 才发布，且建议先用 `--private 1` 仅自己可见测试。
 
-#### 1.6.3 投稿后核验
+### 6.4 发布后核验
 
 新作品通常需过审核才公开可见，投稿成功但 `video list` 暂时查不到属正常。用返回的 `item_id` / `video_id` 作为凭证。
 
 ---
 
-## 2. HyperFrames 视频/图文素材制作
+## 7. HyperFrames 视频素材（可选）
 
-### 2.1 创建项目
+> 只在需要"视频"而非"静态图文"时用。静态爆炸图走第 5 节即可，不必碰这节。
+
+### 7.1 安装与项目创建
+
+HyperFrames 用 `npx` 自动下载，**不要 git clone**。
 
 ```bash
-cd /workspace
-env npm_config_cafile= npx -y --registry=https://registry.npmmirror.com/ hyperframes@latest \
-  init myproj --example blank --non-interactive --skip-skills --resolution portrait
+env npm_config_cafile= npx -y --registry=https://registry.npmmirror.com/ \
+  hyperframes@latest init myproj --example blank --non-interactive --skip-skills --resolution portrait
 ```
 
-可用离线示例：`warm-grain`、`play-mode`、`kinetic-type`、`product-promo`、`nyt-graph`、`decision-tree`、`swiss-grid`、`vignelli`、`blank`。`path-traced-3d` 本环境不可用（WebGL NULL）。
+**网络提示（环境相关，非通用）**：某些公司/内网环境会出现 npm 卡死——根因常是 `NPM_CONFIG_CAFILE` 指向的 CA 证书与镜像源 tarball 不匹配，或默认源被墙。遇到时试：清空 `npm_config_cafile` + 换 npmmirror（如上）；网络正常的机器可去掉这些前缀直接用官方源。是否遇到以本机实测为准，不要默认套用。
 
-### 2.2 关键机制
+离线示例：`warm-grain`、`play-mode`、`kinetic-type`、`product-promo`、`nyt-graph`、`decision-tree`、`swiss-grid`、`vignelli`、`blank`。
+
+### 7.2 关键机制
 
 - **GSAP timeline 寻帧**：场景建好后设 `window.__hf.buildReady=true`，监听 `hf-seek` 事件按 `event.detail.time` 更新状态，**不要用 requestAnimationFrame 循环**。
 - **字幕同步**：`hf-seek` 事件 + `onUpdate` 回调**双驱动**——只挂 `hf-seek` 会导致 snapshot/render 时字幕不更新。
-- **确定性**：任何时刻 t 的画面都能精确还原（seek 可重复）。
+- **确定性**：任意时刻 t 的画面都能精确还原（seek 可重复）。
 - **配音**：edge-tts 生成 `voice.wav`（`zh-CN-XiaoxiaoNeural` 等），ffprobe 读时长，导出每句时间点做字幕轴。
 
-### 2.3 渲染成片
+### 7.3 渲染
 
 ```bash
 cd myproj
-env npm_config_cafile= HYPERFRAMES_FFMPEG_PATH=/usr/bin/ffmpeg \
-  node "$HF" render -o "/workspace/成片.mp4"
+env npm_config_cafile= HYPERFRAMES_FFMPEG_PATH="$(command -v ffmpeg)" \
+  node "$HF" render -o "成片.mp4"
+# HF=$(find ~/.npm/_npx -path "*hyperframes/bin/hyperframes.mjs" | head -1)
 ```
 
-**必须指定 `HYPERFRAMES_FFMPEG_PATH=/usr/bin/ffmpeg`**——HyperFrames 默认找 `/usr/local/bin/ffmpeg`（无 libx264），会失败。
+`HYPERFRAMES_FFMPEG_PATH` 要指向**带 libx264 的那个** ffmpeg（用 `env_probe.py` 或第 2 节确认的路径），很多系统 PATH 第一个 ffmpeg 不含 x264。
 
-### 2.4 动画质量经验
+### 7.4 动画质量与品牌水印
 
-- 元素**分层错峰进场**（序号→图标→标题→描述→标签逐个弹出 + 回弹缓动），不要整块一起淡入。
-- 场景间用**交叉缩放淡入淡出**转场，不要只 `opacity` 硬切。
-- 背景光球持续漂浮、顶部进度条推进、字幕淡入淡出。
-- emoji 图标在部分帧显示成方块 → 改用**内联 SVG 图标**。
-
-### 2.5 品牌水印规范（明赫制作）
-
-左上角 HTML overlay 盖在画面之上：纯文字、无胶囊背景、暖色字、字号约 34px、字重 700、低透明度（0.22～0.42，隐约可见不抢眼）、`left:64px;top:96px;z-index:99`。在 `hf-seek` 回调里按 `t` 算偏移，逐帧飘动：
-
-```js
-x = -26 + 52*(0.5+0.5*Math.sin(t/4.2*Math.PI*2));
-y = 14 - 34*(0.5+0.5*Math.sin(t/4.2*Math.PI*2));
-rotation = -5 + 10*(0.5+0.5*Math.sin(t/4.2*Math.PI*2));
-div.style.transform = `translate(${x}px,${y}px) rotate(${rotation}deg)`;
-```
+- 元素**分层错峰进场**（序号→图标→标题→描述→标签逐个弹出 + 回弹缓动），不要整块淡入。
+- 场景间用**交叉缩放淡入淡出**转场，不要只 `opacity` 硬切；背景光球漂浮、顶部进度条、字幕淡入淡出。
+- emoji 在部分帧显示方块 → 用内联 SVG 图标。
+- **品牌水印"明赫制作"**：左上角 HTML overlay 盖在画面之上，纯文字、无胶囊背景、暖色字、字号约 34px、字重 700、低透明度（0.22～0.42，隐约可见不抢眼）、`left:64px;top:96px;z-index:99`。在 `hf-seek` 回调里按 `t` 算偏移逐帧飘动：
+  ```js
+  x = -26 + 52*(0.5+0.5*Math.sin(t/4.2*Math.PI*2));
+  y = 14 - 34*(0.5+0.5*Math.sin(t/4.2*Math.PI*2));
+  rotation = -5 + 10*(0.5+0.5*Math.sin(t/4.2*Math.PI*2));
+  div.style.transform = `translate(${x}px,${y}px) rotate(${rotation}deg)`;
+  ```
 
 ---
 
-## 3. 年度关键词词云图（本次交付形态）
+## 8. 评论自动回复（可选）
 
-参考风格：纯黑背景 + 宋体衬线 + 每词一色（传统色卡感）+ 词紧密聚成球 + 核心词居中最大。竖屏 1080×1920，可直接发抖音图文。
-
-### 3.1 数据准备
-
-1. 用 1.4 的方法翻页拉全所有作品到 `.all_videos.json`。
-2. 文案分词（jieba + 停用词）得各年高频词。
-3. 下载全部封面到 `.allcovers/`，用联系表（PIL 拼图 + 视觉识别）逐年提取画面词。
-4. 从文案词 + 封面词 curated 每年一组关键词，分三类来源：
-   - **双印证**（青）：文案和画面都指向
-   - **仅文案**（紫）
-   - **仅画面**（品红）：文案没有、靠封面补出
-5. **剔除平台生成的"年度回忆"视频**（文案含 `年度回忆`/`抖音热点记忆`）——它们不是用户创作主题。
-
-### 3.2 球形词云生成算法
-
-核心是**阿基米德螺旋搜索 + 碰撞检测**，让词从球心向外紧密聚成球：
+话术库匹配 + 状态文件去重，避免重复回复。逻辑骨架：
 
 ```python
-# 按字号从大到小放词（核心词最大）
-for word, sz in words:
-    w, h = measure(word, sz) * 1.10   # 宽度补偿，SVG 渲染略宽
-    for step in range(6000):
-        theta = step * 0.13
-        r = 4.2 * theta
-        x = CX + r*math.cos(theta) - w/2
-        y = CY + r*0.92*math.sin(theta) - h/2   # 略扁，贴合竖屏
-        if not in_ball(x+w/2, y+h/2): continue   # 词中心在椭圆内
-        if not in_bounds(x, y, w, h): continue   # 词四角在安全区内，防裁切
-        if any(overlap(box, p) for p in placed): continue
-        place(word, sz, x, y, color); break
-```
-
-关键参数（1080×1920）：
-- 球心 `CX=540, CY=1000`，球半轴 `RX=455, RY=620`
-- 安全区 `MARGIN=42`，`SAFE_TOP=350, SAFE_BOT=1700`（避开标题和底部说明）
-- 词间距 `pad=8`（太大会散、太小会重叠）
-- 字号：核心 210（2字）/160（4字），其余 150→114 递减
-- 字体：`Noto Serif CJK SC`（宋体衬线），用 PIL `getbbox` 测量
-
-### 3.3 导出 PNG
-
-cairosvg 预览快但滤镜支持有限；正式图用 Chromium 无头截图，能完整渲染且尺寸准确：
-
-```bash
-/usr/bin/chromium --headless --no-sandbox --disable-gpu --disable-dev-shm-usage \
-  --hide-scrollbars --force-device-scale-factor=1 \
-  --window-size=1080,1920 --screenshot="$out" "file://$svg" >/dev/null 2>&1
-```
-
-### 3.4 发布
-
-把 9 张图按 1.6.2 的图文投稿流程发布（9 个 image_id + 占位 video_id + `publish_way=1`）。
-
----
-
-## 4. 评论自动回复（可选）
-
-话术库匹配 + 状态文件去重，避免重复回复：
-
-```bash
-# comment_monitor.py 逻辑
 # 1. comment list 拉评论（字段：cid / text）
 # 2. 关键词匹配话术库，未回复过的才回
-# 3. 用 /workspace/.comment_monitor_state.json 记录已回复 cid
+# 3. 用 .comment_monitor_state.json 记录已回复 cid
 # 4. comment reply 发送（每条回复发出前应展示正文并确认）
 ```
 
-用 `automation_update` 配定时任务（如每 5 分钟）。注意：环境若重置，脚本和状态文件可能丢失，长期运营需持久化存储。每条回复按规范应先展示正文获确认，"全自动任意回复"不符合约束——可行方式是预置话术库按关键词自动匹配。
+用 `automation_update` 配定时任务（如每 5 分钟）；状态文件路径相对仓库目录。注意：环境若重置，状态文件可能丢失，长期运营需持久化存储。**每条回复应先展示正文获确认**——"全自动任意回复"不符合约束；可行方式是预置话术库按关键词自动匹配。
 
 ---
 
-## 5. 完整流水线速查
+## 9. 排错 FAQ
 
-```
-bootstrap.sh（环境）
-  → 抖音 CLI 安装 + 扫码登录
-  → video list 翻页拉全 → 文案分词 + 封面识别 → curated 关键词
-  → 球形词云 SVG 生成 → Chromium 导出 9 张竖屏 PNG
-  → upload-image ×9 拿 image_id
-  → 1 秒占位视频 upload 拿 video_id
-  → publish --data - (publish_way=1 + clips + video_id + text) --yes
-  → 核验发布结果（新作品需审核，列表暂不显示属正常）
-```
+| 现象 | 原因 | 处理 |
+|------|------|------|
+| 词云中文变豆腐块 | PIL 找不到中文字体 | 装 `fonts-noto-cjk` 或 `gen_wordball.py --font <字体文件>` |
+| 只出了 SVG 没 PNG | 没找到 Chromium | 装 Chromium，或用 cairosvg 手动转，或 `--no-png` 明确只要 SVG |
+| ffmpeg 报 libx264 缺失 | PATH 第一个 ffmpeg 不含 x264 | 用 `env_probe.py` 找带 x264 的路径传给 `--ffmpeg` / `HYPERFRAMES_FFMPEG_PATH` |
+| npm 卡死 | CA 证书与镜像源不匹配 / 网络 | 清空 `npm_config_cafile` + 换 npmmirror（见 7.1）；以本机实测为准 |
+| 投稿报 `2100005 video_id must have a value` | 图文没传占位视频 ID | 用 `publish_image_text.py`（自动生成占位视频） |
+| CLI 输出解析失败 | 输出有两行 JSON | 用 `json.JSONDecoder().raw_decode()` 取第一个对象 |
+| `Can't open display :0` | 无图形环境 | 无害提示，忽略 |
+| 发布后列表查不到新作品 | 审核中 | 正常，用返回的 item_id/video_id 核验 |
+| WebGL 真 3D 渲染失败 | 浏览器 WebGL 不可用 | `env_probe.py` 确认后走伪 3D(SVG 2.5D)，勿用 Three.js |
 
-## 6. 通用工程约定
+---
 
-- 解析 CLI 输出统一用 `json.JSONDecoder().raw_decode()` 取第一个 JSON 对象（输出有两行）。
-- 投稿参数统一用 stdin 传：`cat payload.json | douyin-open-cli video publish --data - --yes`。
-- 投稿是真实写操作，发布前列出「文件/文案/封面/可见范围/音乐」方案获用户确认。
-- 每天全新环境：关键脚本（bootstrap、词云生成、评论监控）和状态文件建议纳入版本管理。
+## 10. 约定与本沙箱实测备注
+
+**通用工程约定：**
+- 所有路径相对脚本所在目录；产物统一进 `output/`（已 gitignore）。
+- 解析 CLI 输出统一用 `raw_decode()` 取第一个 JSON。
+- 投稿参数用 stdin 传；投稿是真实写操作，发布前核对文案/图片/可见范围，建议先 `--private 1` 测试。
+- 环境差异一律 `env_probe.py` 实测后分支，不写死结论。
+
+**本沙箱历史实测备注（环境相关，仅供参照，不要当成通用事实）：**
+
+| 项 | 当时结果 | 说明 |
+|----|---------|------|
+| WebGL | NULL | Chrome EGL/SwANGLE 初始化失败；换环境后以 `env_probe.py` 实测为准 |
+| ffmpeg | `/usr/bin/ffmpeg` 有 x264，`/usr/local/bin/ffmpeg` 没有 | PATH 第一个未必可用，需逐个探测 |
+| npm | 卡死于 `NPM_CONFIG_CAFILE` | 清空 + npmmirror 解决；网络正常机器无需 |
+| Chrome headless-shell | 未装 | snapshot 走普通 Chrome 截图回退 |
+| `/dev/shm` | 64MB | Chrome 建议 ≥256MB，崩溃时加 `--disable-dev-shm-usage` |
+| HyperFrames doctor | 提示 whisper-cpp / Kokoro TTS 未装 | 可选项，不影响主流程 |
+
+> 这些"实测备注"是**历史快照**，不是硬约束。任何一台新机器都应以 `python3 env_probe.py` 的当前输出为准来决定技术分支。
