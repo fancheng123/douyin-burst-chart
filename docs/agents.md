@@ -14,6 +14,7 @@
 - [3. 抖音开放 CLI](#3-抖音开放-cli)
 - [4. 作品数据分析](#4-作品数据分析)
 - [5. 年度关键词球形爆炸图](#5-年度关键词球形爆炸图)
+  - [5.4 全量汇总：九年合成一颗球](#54-全量汇总九年合成一颗球)
 - [6. 发布抖音图文](#6-发布抖音图文)
 - [7. HyperFrames 视频素材（可选）](#7-hyperframes-视频素材可选)
 - [8. 评论自动回复（可选）](#8-评论自动回复可选)
@@ -53,7 +54,8 @@ douyin-burst-chart/
 ├── scripts/                   # ── 可执行脚本 ──
 │   ├── bootstrap.sh           # 幂等环境引导：装依赖 + 检测（跨平台、不强依赖 root）
 │   ├── env_probe.py           # 环境能力实测：ffmpeg / 字体 / 浏览器 / WebGL
-│   ├── gen_wordball.py        # 球形爆炸图生成：SVG + PNG，自动探测字体与浏览器
+│   ├── gen_wordball.py        # 每年一颗球：SVG + PNG，自动探测字体与浏览器
+│   ├── gen_globe.py           # 九年汇总成一颗大球（跨年累加权重，带球面纵深）
 │   ├── fetch_videos.py        # 翻页拉取账号全部作品 -> data/all_videos.json
 │   └── publish_image_text.py  # 图文投稿：上传图片+占位视频+publish（默认预演）
 ├── config/                    # ── 配置 ──
@@ -63,8 +65,8 @@ douyin-burst-chart/
 │   ├── all_videos.json        # 拉取的作品数据
 │   └── placeholder.mp4        # 图文投稿用的占位视频
 └── output/                    # ── 产物（运行时生成，.gitignore 忽略）──
-    ├── svg/                   # 各年矢量图
-    └── png/                   # 各年竖屏图（可发布）
+    ├── svg/                   # 矢量图（各年份 + globe）
+    └── png/                   # 竖屏图（各年份 + globe.png，可直接发布）
 ```
 
 **所有脚本以「项目根目录」为基准**（脚本在 `scripts/` 下，自动定位其父目录），因此命令统一在项目根目录执行：
@@ -312,6 +314,54 @@ for step in range(6000):
     if any(overlap(box, p) for p in placed): continue
     place(word, sz, color, x, y); break
 ```
+
+### 5.4 全量汇总：九年合成一颗球
+
+`gen_wordball.py` 是**一年一张**。要让所有年份汇总成**一颗大球**（视频/封面那种效果），用 `gen_globe.py`：
+
+```bash
+python3 scripts/gen_globe.py                    # 默认取前 54 个词，一颗球
+python3 scripts/gen_globe.py --top 70           # 词更多，球更满
+python3 scripts/gen_globe.py --yaw 1.2          # 换个角度（螺旋起始相位变了，词位重排）
+python3 scripts/gen_globe.py --title "我的九年" --subtitle "271 条作品"
+python3 scripts/gen_globe.py --footer "" --name mine
+```
+
+产物：`output/png/globe.png`（1080×1920）。
+
+**两个脚本的区别：**
+
+| | `gen_wordball.py` | `gen_globe.py` |
+|---|---|---|
+| 数据 | 单年份 `config[year]` | 全部年份跨年累加 |
+| 输出 | `2018.png` … `2026.png` | `globe.png` 一张 |
+| 用途 | 年度回顾系列 | 封面 / 单图一眼看全 |
+
+**跨年权重怎么算：** 同一词在各年的得分累加，多年反复出现的词自然靠前。配置两种格式都认：
+
+```jsonc
+// 新版
+{"2018": {"count": 5, "words": [["西安", 2.4], ["钟鼓楼", 1.2]]}}
+// 旧版（四类词）
+{"2018": {"count": 5, "core": ["西安"], "both": ["长安城"], "text": ["冠军"], "visual": ["QQ飞车"]}}
+```
+
+旧版四类词的权重：`core 3.0 > both 2.2 > text 1.5 > visual 1.2`。
+
+**为什么不做真 3D 投影：** 试过球面斐波那契分布 + 正交投影，结果是左右挤、中间空（球面均匀不等于投影均匀），还容易裁切。改成「螺旋填充 + 距离推深度」后两个问题一起解决——2D 上绝不重叠（碰撞检测），纵深靠 `z = sqrt(1 - d²)` 反推，中心词大而亮、边缘词小而暗，视觉上就是一颗实心球，且完全不需要 WebGL/GPU。
+
+关键参数（都在 `gen_globe.py` 顶部）：
+
+| 参数 | 默认 | 含义 |
+|------|------|------|
+| `RX, RY` | 438, 540 | 球投影椭圆半径 |
+| `CX, CY` | 540, 1045 | 球心 |
+| `BASE_SIZE` | 62 | 字号基数 |
+| 字号衰减 | `1 - 0.20*d` | d 是到球心归一化距离 |
+| 亮度 | `0.30 + 0.70*z` | z 越大越靠前越亮 |
+| 词间距 | `pad=8` | 比 wordball 大，避免大词贴脸 |
+
+> 调参经验：球偏小 → 调大 `BASE_SIZE` 或调小 `RX/RY`；中心空洞 → 减小 `pad` 或增加 `--top`；边缘词看不清 → 把衰减 `0.20` 降到 `0.15`。
 
 ---
 
