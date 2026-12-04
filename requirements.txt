@@ -1,0 +1,15 @@
+# 年度关键词球 / 抖音图文自动化 —— Python 依赖
+# 安装：python3 -m pip install -r requirements.txt
+# 说明：债券类工具（edge-tts / cairosvg）为可选，核心出图只需要 Pillow。
+
+# 核心：词云生成（字体测量 + PIL 渲染 + 联系表拼图）
+Pillow>=10.0.0
+
+# 作品文案分词（分析阶段用到；只出图可不下）
+jieba>=0.42.1
+
+# 可选：SVG 直接转 PNG（无 Chromium 时的回退方案）
+cairosvg>=2.7.0
+
+# 可选：视频配音（仅做 HyperFrames 视频时需要，出图不需要）
+edge-tts>=6.1.0
